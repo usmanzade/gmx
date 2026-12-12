@@ -9,7 +9,7 @@
       "params": ["android.os.Bundle"],
       "returns": "void",
       "variants": [
-        {"class": "org.telegram.ui.LaunchActivity", "method": "onCreate", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0"]}
+        {"class": "org.telegram.ui.LaunchActivity", "method": "onCreate", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0", "13.4.6.1"]}
       ]
     },
     {
@@ -26,7 +26,7 @@
         "trusted_on": "13.0.2.0"
       },
       "variants": [
-        {"class": "lkb", "method": "v", "versions": ["13.4.6.0"], "auto": true},
+        {"class": "lkb", "method": "v", "versions": ["13.4.6.0", "13.4.6.1"], "auto": true},
         {"class": "org.telegram.messenger.w60", "method": "w", "versions": ["13.2.2.0", "13.2.2.1", "13.2.2.2"], "auto": true},
         {"class": "org.telegram.messenger.v40", "method": "w", "versions": ["13.0.2.0"]}
       ]
@@ -40,7 +40,7 @@
       "params": ["long"],
       "returns": null,
       "variants": [
-        {"class": "org.telegram.tgnet.ConnectionsManager", "method": "native_expireFile", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0"]}
+        {"class": "org.telegram.tgnet.ConnectionsManager", "method": "native_expireFile", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0", "13.4.6.1"]}
       ]
     },
     {
@@ -52,7 +52,7 @@
       "params": ["long"],
       "returns": null,
       "variants": [
-        {"class": "org.telegram.tgnet.ConnectionsManager", "method": "native_daysFile", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0"]}
+        {"class": "org.telegram.tgnet.ConnectionsManager", "method": "native_daysFile", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0", "13.4.6.1"]}
       ]
     },
     {
@@ -64,7 +64,7 @@
       "params": ["long"],
       "returns": null,
       "variants": [
-        {"class": "org.telegram.tgnet.ConnectionsManager", "method": "native_checkLicense", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0"]}
+        {"class": "org.telegram.tgnet.ConnectionsManager", "method": "native_checkLicense", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0", "13.4.6.1"]}
       ]
     },
     {
@@ -76,7 +76,7 @@
       "params": ["int", "boolean"],
       "returns": null,
       "variants": [
-        {"class": "org.telegram.tgnet.ConnectionsManager", "method": "native_removeInstance", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0"]}
+        {"class": "org.telegram.tgnet.ConnectionsManager", "method": "native_removeInstance", "versions": ["13.0.2.0", "13.2.2.0", "13.2.2.1", "13.2.2.2", "13.4.6.0", "13.4.6.1"]}
       ]
     }
   ]
