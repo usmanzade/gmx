@@ -1,6 +1,4 @@
 {
-  "schema": 1,
-  "package": "ir.ilmili.telegraph",
   "device_tested": ["13.0.2.0"],
   "targets": [
     {
@@ -26,10 +24,10 @@
         "trusted_on": "13.0.2.0"
       },
       "variants": [
-        {"class": "hlb", "method": "v", "versions": ["13.4.6.3"], "auto": true},
-        {"class": "mkb", "method": "v", "versions": ["13.4.6.2"], "auto": true},
-        {"class": "lkb", "method": "v", "versions": ["13.4.6.0", "13.4.6.1"], "auto": true},
-        {"class": "org.telegram.messenger.w60", "method": "w", "versions": ["13.2.2.0", "13.2.2.1", "13.2.2.2"], "auto": true},
+        {"class": "hlb", "method": "v", "versions": ["13.4.6.3"]},
+        {"class": "mkb", "method": "v", "versions": ["13.4.6.2"]},
+        {"class": "lkb", "method": "v", "versions": ["13.4.6.0", "13.4.6.1"]},
+        {"class": "org.telegram.messenger.w60", "method": "w", "versions": ["13.2.2.0", "13.2.2.1", "13.2.2.2"]},
         {"class": "org.telegram.messenger.v40", "method": "w", "versions": ["13.0.2.0"]}
       ]
     },

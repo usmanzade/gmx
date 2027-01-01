@@ -5,17 +5,21 @@ on:
     branches: [main]
     paths: [gradle.properties]
 
-permissions:
-  contents: read
-  actions: write
+permissions: {}
 
 jobs:
   release:
+    name: Start release
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Start release if the tag does not exist yet
         env:
@@ -26,4 +30,4 @@ jobs:
             echo "Tag v${version} already exists; nothing to release."
             exit 0
           fi
-          gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref main -f tag="v${version}"
+          gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref main -f tag="v${version}" -f commit="${GITHUB_SHA}"
