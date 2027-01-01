@@ -8,7 +8,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adapt
 
-EMPTY = {"targets": [], "device_tested": []}
+EMPTY = {"targets": []}
 GENERATED = (
     "targets.json",
     "SUPPORTED.md",
@@ -26,13 +26,14 @@ def git(args, cwd, check=True):
         raise SystemExit("git %s failed: %s" % (" ".join(args), out.stderr.strip()))
     return out.stdout
 
-def vkey(tag):
-    return [(0, int(x), "") if x.isdigit() else (1, 0, x) for x in re.split(r"[.\-]", tag.lstrip("v"))]
+def tag_key(tag):
+    release, _, prerelease = tag.lstrip("v").partition("-")
+    return adapt.vkey(release), not prerelease, adapt.vkey(prerelease)
 
 def previous_tag(tag, cwd):
     tags = [t for t in git(["tag", "--list", "v*"], cwd).split() if t != tag]
-    older = [t for t in tags if vkey(t) < vkey(tag)]
-    return max(older, key=vkey) if older else None
+    older = [t for t in tags if tag_key(t) < tag_key(tag)]
+    return max(older, key=tag_key) if older else None
 
 def targets_at(ref, cwd):
     out = subprocess.run(["git", "show", "%s:targets.json" % ref], cwd=cwd, capture_output=True, text=True,
@@ -52,7 +53,7 @@ def targets_at(ref, cwd):
 
 def commits(prev, ref, cwd):
     rng = "%s..%s" % (prev, ref) if prev else ref
-    out = git(["log", rng, "--no-merges", "--pretty=format:@@%s", "--name-only"], cwd)
+    out = git(["log", rng, "--no-merges", "--no-renames", "--pretty=format:@@%s", "--name-only"], cwd)
     result, subject, files = [], None, []
     for line in out.splitlines() + ["@@"]:
         if line.startswith("@@"):
@@ -69,22 +70,21 @@ def builds(data):
 def affects_module(files):
     return any(f.startswith("app/src/main/") and f not in GENERATED for f in files)
 
+def join_builds(found):
+    ordered = sorted(found, key=adapt.vkey)
+    return " & ".join(filter(None, [", ".join(ordered[:-1]), ordered[-1]]))
+
 def render(new, old, subjects, first=False):
     notes = []
-    tested = set(new.get("device_tested", [])) if new is not None else set()
-
-    def label(build):
-        return build if build in tested else "%s (not device-tested)" % build
-
     if first:
-        found = sorted(builds(new), key=vkey, reverse=True) if new is not None else []
-        notes.append("Initial release." + (" Supports Graph Messenger %s." % ", ".join(map(label, found)) if found else ""))
+        found = builds(new) if new is not None else set()
+        notes.append("Initial release" + (" for Graph Messenger " + join_builds(found) if found else ""))
     else:
-        if new is not None and old is not None:
-            for build in sorted(builds(new) - builds(old), key=vkey):
-                notes.append("Added support for Graph Messenger %s." % label(build))
+        added = builds(new) - builds(old) if new is not None and old is not None else set()
+        if added:
+            notes.append("Added support for Graph Messenger " + join_builds(added))
         notes.extend(subject for subject, files in subjects if affects_module(files))
-    notes = list(dict.fromkeys(notes)) or ["No user-facing changes."]
+    notes = list(dict.fromkeys(notes)) or ["Nothing new to see, just housekeeping"]
     return "".join("- %s\n" % n for n in notes)
 
 def main(argv=None):

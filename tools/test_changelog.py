@@ -8,9 +8,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import changelog
 
-def data(versions, tested=("13.0.2.0",)):
+def data(versions):
     return {
-        "device_tested": list(tested),
         "targets": [{"id": "premium", "variants": [{"class": "a.B", "method": "c", "versions": list(versions)}]}],
     }
 
@@ -21,20 +20,16 @@ MODULE = ["app/src/main/java/com/usmanzade/gmx/GmxModule.java"]
 class RenderTests(unittest.TestCase):
     def test_first_release(self):
         self.assertEqual(changelog.render(ONE, changelog.EMPTY, [], first=True),
-                         "- Initial release. Supports Graph Messenger 13.0.2.0.\n")
-
-    def test_first_release_marks_untested_builds(self):
-        text = changelog.render(data(["13.0.2.0", "13.1.0.0"]), changelog.EMPTY, [], first=True)
-        self.assertIn("13.1.0.0 (not device-tested)", text)
-        self.assertNotIn("13.0.2.0 (", text)
+                         "- Initial release for Graph Messenger 13.0.2.0\n")
 
     def test_new_build_only_what_is_new(self):
-        text = changelog.render(TWO, ONE, [("Adapt to Graph Messenger 13.1.0.0", ["targets.json", "SUPPORTED.md"])])
-        self.assertEqual(text, "- Added support for Graph Messenger 13.1.0.0 (not device-tested).\n")
+        text = changelog.render(TWO, ONE, [("hooks for 13.1.0.0", ["targets.json", "SUPPORTED.md"])])
+        self.assertEqual(text, "- Added support for Graph Messenger 13.1.0.0\n")
 
-    def test_tested_build_has_no_suffix(self):
-        text = changelog.render(data(["13.0.2.0", "13.1.0.0"], tested=("13.0.2.0", "13.1.0.0")), ONE, [])
-        self.assertEqual(text, "- Added support for Graph Messenger 13.1.0.0.\n")
+    def test_new_builds_share_a_line(self):
+        text = changelog.render(data(["13.0.2.0", "13.10.0.0", "13.2.0.0"]), ONE, [])
+        self.assertEqual(text, "- Added support for Graph Messenger 13.2.0.0 & 13.10.0.0\n")
+        self.assertEqual(changelog.join_builds({"3", "1", "2"}), "1, 2 & 3")
 
     def test_module_commits_are_listed_once(self):
         subjects = [("Fix log wording", MODULE), ("Fix log wording", MODULE), ("Update CI", [".github/workflows/ci.yml"]),
@@ -43,11 +38,11 @@ class RenderTests(unittest.TestCase):
 
     def test_generated_files_alone_are_not_a_module_change(self):
         files = ["app/src/main/java/com/usmanzade/gmx/Targets.java", "targets.json"]
-        self.assertEqual(changelog.render(ONE, ONE, [("Adapt", files)]), "- No user-facing changes.\n")
+        self.assertEqual(changelog.render(ONE, ONE, [("Adapt", files)]), "- Nothing new to see, just housekeeping\n")
 
     def test_unreadable_targets_still_produce_notes(self):
         self.assertEqual(changelog.render(None, None, [("Fix log wording", MODULE)]), "- Fix log wording\n")
-        self.assertEqual(changelog.render(None, None, [], first=True), "- Initial release.\n")
+        self.assertEqual(changelog.render(None, None, [], first=True), "- Initial release\n")
 
 class RepositoryTests(unittest.TestCase):
     def repo(self, tmp, first_text, second_text, second_files=None):
@@ -84,18 +79,23 @@ class RepositoryTests(unittest.TestCase):
             self.assertIsNone(changelog.previous_tag("v1.0.0", tmp))
             self.assertEqual(changelog.previous_tag("v1.0.10", tmp), "v1.0.1")
 
+    def test_prerelease_comes_before_its_release(self):
+        tags = ["v1.1.0", "v1.0.9", "v1.1.0-rc1", "v1.1.0-beta", "v1.1.1"]
+        self.assertEqual(sorted(tags, key=changelog.tag_key),
+                         ["v1.0.9", "v1.1.0-beta", "v1.1.0-rc1", "v1.1.0", "v1.1.1"])
+
     def test_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.repo(tmp, json.dumps(ONE), json.dumps(TWO))
             out = self.run_tool(tmp)
         self.assertEqual(out.returncode, 0)
-        self.assertEqual(out.stdout, "- Added support for Graph Messenger 13.1.0.0 (not device-tested).\n")
+        self.assertEqual(out.stdout, "- Added support for Graph Messenger 13.1.0.0\n")
 
     def test_first_tag_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.repo(tmp, json.dumps(ONE), json.dumps(TWO))
             out = self.run_tool(tmp, "v1.0.0")
-        self.assertEqual(out.stdout, "- Initial release. Supports Graph Messenger 13.0.2.0.\n")
+        self.assertEqual(out.stdout, "- Initial release for Graph Messenger 13.0.2.0\n")
 
     def test_trailing_comma_does_not_stop_the_notes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -119,7 +119,7 @@ class RepositoryTests(unittest.TestCase):
             self.repo(tmp, '{"targets": [,]}', json.dumps(TWO))
             out = self.run_tool(tmp)
         self.assertEqual(out.returncode, 0)
-        self.assertEqual(out.stdout, "- No user-facing changes.\n")
+        self.assertEqual(out.stdout, "- Nothing new to see, just housekeeping\n")
         self.assertIn("v1.0.0: ", out.stderr)
 
     def test_missing_targets_file_in_older_release_is_not_an_error(self):
