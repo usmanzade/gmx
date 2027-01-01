@@ -2,9 +2,11 @@ import argparse
 import json
 import os
 import re
+import struct
 import sys
 import tempfile
 import zipfile
+import zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TARGETS_JSON = os.path.join(ROOT, "targets.json")
@@ -16,8 +18,10 @@ ACC_STATIC, ACC_NATIVE, ACC_ABSTRACT = 0x8, 0x100, 0x400
 PRIM = {"void": "V", "boolean": "Z", "int": "I", "long": "J", "byte": "B",
         "short": "S", "char": "C", "float": "F", "double": "D"}
 PROBLEMS = {"SUSPECT", "AMBIGUOUS", "MISSING"}
-SAFE_NAME = re.compile(r"^[A-Za-z0-9_.$]+$")
-SAFE_VERSION = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+DEX_NAME = re.compile(r"classes\d*\.dex")
+BASE_APKS = ("base.apk", "splits/base-master.apk", "base-master.apk")
+SAFE_NAME = re.compile(r"[A-Za-z0-9_.$]+")
+SAFE_VERSION = re.compile(r"[A-Za-z0-9._-]{1,40}")
 
 def to_desc(java_type):
     dims = 0
@@ -33,6 +37,10 @@ def param_desc(params):
 def java_name(class_desc):
     return class_desc[1:-1].replace("/", ".")
 
+def quiet_androguard():
+    from loguru import logger
+    logger.remove()
+
 class Method:
     __slots__ = ("name", "desc", "flags", "ins")
 
@@ -45,41 +53,60 @@ class Klass:
     def __init__(self, name, fields, methods):
         self.name, self.fields, self.methods = name, fields, methods
 
-def load_index(apk_path, wanted_classes, owner_descs):
-    from loguru import logger
-    logger.remove()
+def dex_table(dex, header_offset, row):
+    size, offset = struct.unpack_from("<II", dex, header_offset)
+    return struct.iter_unpack(row, dex[offset:offset + size * struct.calcsize(row)])
+
+def read_descriptor(dex, offset):
+    while dex[offset] & 0x80:
+        offset += 1
+    return dex[offset + 1:dex.index(0, offset + 1)].decode("utf-8", "replace")
+
+def dex_is_relevant(dex, class_descs, field_descs):
+    strings = [offset for offset, in dex_table(dex, 0x38, "<I")]
+    types = [read_descriptor(dex, strings[index]) for index, in dex_table(dex, 0x40, "<I")]
+    defined = {index for index, in dex_table(dex, 0x60, "<I28x")}
+    if any(types[index] in class_descs for index in defined):
+        return True
+    return any(types[type_index] in field_descs and owner in defined
+               for owner, type_index in dex_table(dex, 0x50, "<HH4x"))
+
+def read_method(method):
+    def instructions():
+        if method.get_code():
+            for ins in method.get_instructions():
+                yield ins.get_name(), ins.get_output()
+    return Method(method.get_name(), method.get_descriptor().replace(" ", ""), method.get_access_flags(), instructions)
+
+def read_dex(dex, class_descs, field_descs):
+    quiet_androguard()
     from androguard.core.dex import DEX
 
+    for c in DEX(dex).get_classes():
+        fields = [(f.get_name(), f.get_descriptor()) for f in c.get_fields()]
+        if c.get_name() in class_descs or any(desc in field_descs for _, desc in fields):
+            yield Klass(java_name(c.get_name()), fields, [read_method(m) for m in c.get_methods()])
+
+def load_index(apk_path, class_descs, field_descs):
     index = {}
     with zipfile.ZipFile(apk_path) as z:
-        dex_names = sorted(n for n in z.namelist() if re.fullmatch(r"classes\d*\.dex", n))
-        if not dex_names:
+        names = sorted(n for n in z.namelist() if DEX_NAME.fullmatch(n))
+        if not names:
             raise SystemExit("no classes*.dex in " + apk_path)
-        for n in dex_names:
-            dex = DEX(z.read(n))
-            for c in dex.get_classes():
-                name = java_name(c.get_name())
-                fields = [(f.get_name(), f.get_descriptor()) for f in c.get_fields()]
-                if name not in wanted_classes and not any(d in owner_descs for _, d in fields):
-                    continue
-                methods = []
-                for m in c.get_methods():
-                    def ins(m=m):
-                        return ((i.get_name(), i.get_output()) for i in m.get_instructions()) \
-                            if m.get_code() else iter(())
-                    methods.append(Method(m.get_name(), m.get_descriptor().replace(" ", ""),
-                                          m.get_access_flags(), ins))
-                index[name] = Klass(name, fields, methods)
-            print("scanned", n, file=sys.stderr, flush=True)
+        for name in names:
+            dex = z.read(name)
+            if dex_is_relevant(dex, class_descs, field_descs):
+                index.update((klass.name, klass) for klass in read_dex(dex, class_descs, field_descs))
+                print("scanned", name, file=sys.stderr, flush=True)
     return index
 
 def wanted_from(data):
-    classes, owners = set(), set()
+    classes, fields = set(), set()
     for t in data["targets"]:
-        classes.update(v["class"] for v in t["variants"])
+        classes.update(to_desc(v["class"]) for v in t["variants"])
         if t.get("fingerprint"):
-            owners.add(to_desc(t["fingerprint"]["owner_field"]))
-    return classes, owners
+            fields.add(to_desc(t["fingerprint"]["owner_field"]))
+    return classes, fields
 
 def variant_matches(index, target, variant):
     klass = index.get(variant["class"])
@@ -122,62 +149,55 @@ def vkey(version):
 def add_version(variant, version):
     if version not in variant["versions"]:
         variant["versions"] = sorted(variant["versions"] + [version], key=vkey)
-        return True
-    return False
 
 def fmt(cands):
     return ", ".join("%s#%s" % c for c in cands) or "none"
 
+def check_known(target, variant, cands, version):
+    known = (variant["class"], variant["method"])
+    name = fmt([known])
+    fp = target.get("fingerprint")
+    notes = []
+    if fp and known not in cands:
+        if fp.get("trusted_on"):
+            return "SUSPECT", name + " matches by signature, but the fingerprint finds: " + fmt(cands), notes
+        notes.append("fingerprint does not describe the known target (finds: %s); relocation stays disabled" % fmt(cands))
+    elif len(cands) > 1:
+        notes.append("fingerprint found %d candidates (%s); not enough to trust it" % (len(cands), fmt(cands)))
+    elif fp and not fp.get("trusted_on"):
+        fp["trusted_on"] = version
+        notes.append("fingerprint confirmed the known target on %s: relocation enabled" % version)
+    add_version(variant, version)
+    return "OK", name, notes
+
+def relocate(target, cands, version):
+    fp = target.get("fingerprint")
+    if not fp:
+        return "MISSING", "no variant matches", []
+    if not fp.get("trusted_on"):
+        return ("MISSING", "no variant matches; fingerprint candidates: " + fmt(cands),
+                ["fingerprint is not trusted yet, so no relocation was attempted"])
+    if len(cands) > 1:
+        return "AMBIGUOUS", "candidates: " + fmt(cands), []
+    if not cands:
+        return "MISSING", "no variant matches; fingerprint candidates: none", []
+    cls, method = cands[0]
+    if not SAFE_NAME.fullmatch(cls) or not SAFE_NAME.fullmatch(method):
+        return "MISSING", "candidate has unexpected characters in its name", []
+    target["variants"].insert(0, {"class": cls, "method": method, "versions": [version]})
+    return "MOVED", fmt(cands), []
+
 def analyze(data, index, version):
     results = []
     for t in data["targets"]:
-        res = {"id": t["id"], "status": "OK", "detail": "", "notes": []}
-        results.append(res)
-        matched = [v for v in t["variants"] if variant_matches(index, t, v)]
-        fp = t.get("fingerprint")
-        cands = fingerprint_candidates(index, t) if fp else []
-        trusted = bool(fp and fp.get("trusted_on"))
-
-        if matched:
-            first = matched[0]
-            res["detail"] = "%s#%s" % (first["class"], first["method"])
-            if fp:
-                names = {(v["class"], v["method"]) for v in matched}
-                hit = [c for c in cands if c in names]
-                if hit and len(cands) == 1:
-                    if not trusted:
-                        fp["trusted_on"] = version
-                        res["notes"].append("fingerprint confirmed the known target on %s: relocation enabled" % version)
-                elif hit:
-                    res["notes"].append("fingerprint found %d candidates (%s); not enough to trust it" % (len(cands), fmt(cands)))
-                elif trusted:
-                    res["status"] = "SUSPECT"
-                    res["detail"] += " matches by signature, but the fingerprint finds: " + fmt(cands)
-                    continue
-                else:
-                    res["notes"].append("fingerprint does not describe the known target (finds: %s); relocation stays disabled" % fmt(cands))
-            add_version(first, version)
-            continue
-
-        if trusted and len(cands) == 1 and not all(SAFE_NAME.match(x) for x in cands[0]):
-            res["status"], res["detail"] = "MISSING", "candidate has unexpected characters in its name"
-        elif trusted and len(cands) == 1:
-            cls, method = cands[0]
-            same = [v for v in t["variants"] if (v["class"], v["method"]) == (cls, method)]
-            if same:
-                add_version(same[0], version)
-                res["notes"].append("existing variant revived after a signature mismatch")
-            else:
-                t["variants"].insert(0, {"class": cls, "method": method, "versions": [version], "auto": True})
-            res["status"], res["detail"] = "MOVED", "%s#%s" % (cls, method)
-        elif trusted and len(cands) > 1:
-            res["status"], res["detail"] = "AMBIGUOUS", "candidates: " + fmt(cands)
-        else:
-            res["status"] = "MISSING"
-            res["detail"] = "no variant matches" + ("; fingerprint candidates: " + fmt(cands) if fp else "")
-            if fp and not trusted:
-                res["notes"].append("fingerprint is not trusted yet, so no relocation was attempted")
+        cands = fingerprint_candidates(index, t) if t.get("fingerprint") else []
+        variant = next((v for v in t["variants"] if variant_matches(index, t, v)), None)
+        status, detail, notes = check_known(t, variant, cands, version) if variant else relocate(t, cands, version)
+        results.append({"id": t["id"], "status": status, "detail": detail, "notes": notes})
     return results
+
+def has_problems(results):
+    return any(r["status"] in PROBLEMS for r in results)
 
 def const_name(target_id):
     return re.sub(r"[^A-Za-z0-9]", "_", target_id).upper()
@@ -206,7 +226,7 @@ def render_java(data):
         params = "new String[] {%s}" % ", ".join(jstr(p) for p in t["params"])
         variants = "new String[][] {%s}" % ", ".join(
             "{%s, %s}" % (jstr(v["class"]), jstr(v["method"])) for v in t["variants"])
-        group = jstr(group_of(t)) if t["role"] != "anchor" else "null"
+        group = jstr(t["group"]) if t["role"] != "anchor" else "null"
         lines.append("    static final Target %s = new Target(%s, %s, %s, %s, %s, %s, %s,\n            %s);" % (
             name, jstr(t["id"]), group, jvalue(t.get("value")), "true" if t.get("native") else "false",
             params, jstr(t["returns"]) if t.get("returns") else "null",
@@ -260,9 +280,6 @@ def bump_version():
 def read_text(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
-
-def group_of(target):
-    return target.get("group") or ("telegraph" if target.get("native") else "telegram")
 
 def _scalar(v):
     return json.dumps(v, ensure_ascii=False)
@@ -349,27 +366,23 @@ def load_data():
     except json.JSONDecodeError as err:
         raise SystemExit(describe_json_error(text, err))
 
-def save_data(data):
-    write_if_changed(TARGETS_JSON, dump_json(data))
+def has_code(bundle, name):
+    with bundle.open(name) as f, zipfile.ZipFile(f) as apk:
+        return "classes.dex" in apk.namelist()
 
 def find_base_apk(path, tmp):
     if path.lower().endswith(".apk"):
         return path
     with zipfile.ZipFile(path) as z:
-        names = z.namelist()
-        apks = [n for n in names if n.lower().endswith(".apk")]
-        pick = next((n for n in ("base.apk", "splits/base-master.apk", "base-master.apk") if n in names), None)
+        apks = [n for n in z.namelist() if n.lower().endswith(".apk")]
+        apks.sort(key=lambda n: (n not in BASE_APKS, not os.path.basename(n).startswith("base")))
+        pick = next((n for n in apks if has_code(z, n)), None)
         if pick is None:
-            pick = next((n for n in apks if os.path.basename(n).startswith("base")), None)
-        if pick is None and len(apks) == 1:
-            pick = apks[0]
-        if pick is None:
-            raise SystemExit("no base.apk in %s (found: %s)" % (path, ", ".join(apks) or "no apks"))
+            raise SystemExit("no APK with code in %s (found: %s)" % (path, ", ".join(apks) or "no apks"))
         return z.extract(pick, tmp)
 
 def apk_version(apk_path):
-    from loguru import logger
-    logger.remove()
+    quiet_androguard()
     from androguard.core.apk import APK
     return APK(apk_path).get_androidversion_name()
 
@@ -379,43 +392,41 @@ def render_report(version, results, applied, new_version, record_changed):
         out.append("- **%s** `%s`: %s" % (r["status"], r["id"], r["detail"]))
         out.extend("  - %s" % n for n in r["notes"])
     out.append("")
-    if any(r["status"] in PROBLEMS for r in results):
-        out.append("**Needs a human:** the targets marked SUSPECT, AMBIGUOUS or MISSING were not changed.")
+    if has_problems(results):
+        out.append("**Needs a human:** nothing was written, sort out the targets that are not OK or MOVED first")
+        return "\n".join(out) + "\n"
     if any(r["status"] == "MOVED" for r in results):
-        out.append("Moved targets were relocated by fingerprint (static match only). Test on a device before release.")
+        out.append("Moved targets were found by fingerprint and have never seen a phone, try them on one before release")
     if new_version:
-        out.append("Module version bumped to %s." % new_version)
+        out.append("Module goes to %s" % new_version)
     elif applied and record_changed:
-        out.append("Hook targets unchanged; only the supported-build record was updated (no release needed).")
-    elif applied and not any(r["status"] in PROBLEMS for r in results):
-        out.append("Nothing to update: this build is already recorded and every target matches.")
+        out.append("Same hooks, one more build on the list, no release needed")
+    elif applied:
+        out.append("Already on the list, nothing to do")
     return "\n".join(out) + "\n"
+
+def apply(data):
+    write_if_changed(TARGETS_JSON, dump_json(data))
+    write_if_changed(SUPPORTED_MD, render_supported(data))
+    return bump_version() if write_if_changed(JAVA_OUT, render_java(data)) else None
 
 def cmd_analyze(args):
     data = load_data()
+    before = dump_json(data)
     with tempfile.TemporaryDirectory() as tmp:
         apk = find_base_apk(args.file, tmp)
         version = args.version or apk_version(apk)
-        if not version or not SAFE_VERSION.match(version):
+        if not version or not SAFE_VERSION.fullmatch(version):
             raise SystemExit("unusable versionName %r; pass --version" % version)
-        classes, owners = wanted_from(data)
-        before = dump_json(data)
-        results = analyze(data, load_index(apk, classes, owners), version)
-        record_changed = dump_json(data) != before
+        results = analyze(data, load_index(apk, *wanted_from(data)), version)
 
-    new_version = None
-    if args.apply:
-        save_data(data)
-        java_changed = write_if_changed(JAVA_OUT, render_java(data))
-        write_if_changed(SUPPORTED_MD, render_supported(data))
-        if java_changed:
-            new_version = bump_version()
-    report = render_report(version, results, args.apply, new_version, record_changed)
+    applied = args.apply and not has_problems(results)
+    new_version = apply(data) if applied else None
+    report = render_report(version, results, applied, new_version, dump_json(data) != before)
     print(report)
     if args.report:
-        with open(args.report, "w") as f:
-            f.write(report)
-    return 2 if any(r["status"] in PROBLEMS for r in results) else 0
+        write_if_changed(args.report, report)
+    return 2 if has_problems(results) else 0
 
 def cmd_gen(args):
     data = load_data()
@@ -442,7 +453,10 @@ def main(argv=None):
     g = sub.add_parser("gen", help="regenerate Targets.java and SUPPORTED.md from targets.json")
     g.add_argument("--check", action="store_true", help="only verify that the generated files are current")
     args = p.parse_args(argv)
-    return cmd_analyze(args) if args.cmd == "analyze" else cmd_gen(args)
+    try:
+        return cmd_analyze(args) if args.cmd == "analyze" else cmd_gen(args)
+    except (OSError, zipfile.BadZipFile, zlib.error, struct.error) as err:
+        raise SystemExit("adapt: %s" % err)
 
 if __name__ == "__main__":
     sys.exit(main())

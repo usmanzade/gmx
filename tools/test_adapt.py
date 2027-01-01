@@ -1,17 +1,18 @@
-import copy
+import importlib.util
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
 import zipfile
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adapt
 
 FIXTURE_TEXT = r'''{
-  "schema": 1,
-  "package": "ir.ilmili.telegraph",
   "device_tested": ["13.0.2.0"],
   "targets": [
     {
@@ -95,6 +96,24 @@ FIXTURE_TEXT = r'''{
 USER = "Lorg/telegram/tgnet/TLRPC$User;"
 READ = ("iget-boolean", "v0, v0, Lorg/telegram/tgnet/TLRPC$User;->premium Z")
 
+TESTDATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "testdata")
+HAS_ANDROGUARD = importlib.util.find_spec("androguard") is not None
+
+def testdata(name):
+    with open(os.path.join(TESTDATA, name), "rb") as f:
+        return f.read()
+
+def write_zip(path, entries):
+    with zipfile.ZipFile(path, "w") as z:
+        for name, content in entries.items():
+            z.writestr(name, content)
+    return path
+
+def apk_bytes(**entries):
+    out = io.BytesIO()
+    write_zip(out, {name + ".dex": content for name, content in entries.items()})
+    return out.getvalue()
+
 def method(name, desc, flags=1, ins=()):
     return adapt.Method(name, desc, flags, lambda: iter(ins))
 
@@ -173,6 +192,15 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(result(adapt.analyze(d, sus, "13.1.0.0"), "premium")["status"], "SUSPECT")
         self.assertEqual(len(target(d, "premium")["variants"]), 1)
 
+    def test_fingerprint_on_a_later_variant_is_suspect(self):
+        d = data(trusted="13.0.2.0")
+        target(d, "premium")["variants"].insert(0, {"class": "hlb", "method": "v", "versions": ["13.4.6.3"]})
+        before = adapt.dump_json(target(d, "premium"))
+        res = result(adapt.analyze(d, current_build(premium_class("hlb", "v", reads=False)), "14.0.0.0"), "premium")
+        self.assertEqual(res["status"], "SUSPECT")
+        self.assertIn("hlb#v matches by signature, but the fingerprint finds: org.telegram.messenger.v40#w", res["detail"])
+        self.assertEqual(adapt.dump_json(target(d, "premium")), before)
+
     def test_unsafe_candidate_name_is_refused(self):
         d = data(trusted="13.0.2.0")
         evil = premium_class("org.telegram.messenger.a1", 'q"; evil();//')
@@ -196,11 +224,6 @@ def current_build_without_natives():
 class GeneratedFileTests(unittest.TestCase):
     def test_json_layout_is_stable(self):
         self.assertEqual(adapt.dump_json(json.loads(FIXTURE_TEXT)), FIXTURE_TEXT)
-
-    def test_group_defaults_for_older_files(self):
-        self.assertEqual(adapt.group_of({"native": True}), "telegraph")
-        self.assertEqual(adapt.group_of({}), "telegram")
-        self.assertEqual(adapt.group_of({"group": "x", "native": True}), "x")
 
     def test_java_contains_groups(self):
         java = adapt.render_java(data())
@@ -274,22 +297,154 @@ class JsonErrorTests(unittest.TestCase):
                 adapt.TARGETS_JSON = old
         self.assertIn("not valid JSON", str(ctx.exception))
 
+class DexTests(unittest.TestCase):
+    def relevant(self, name, classes=(), fields=()):
+        return adapt.dex_is_relevant(testdata(name), {adapt.to_desc(c) for c in classes}, {adapt.to_desc(f) for f in fields})
+
+    def test_defined_class_makes_a_dex_relevant(self):
+        self.assertTrue(self.relevant("graph.dex", classes=["org.telegram.ui.LaunchActivity"]))
+        self.assertFalse(self.relevant("unrelated.dex", classes=["org.telegram.ui.LaunchActivity"]))
+
+    def test_referenced_class_does_not(self):
+        self.assertFalse(self.relevant("graph.dex", classes=["android.os.Bundle"]))
+
+    def test_field_type_makes_a_dex_relevant(self):
+        self.assertTrue(self.relevant("graph.dex", fields=["org.telegram.tgnet.TLRPC$User"]))
+        self.assertFalse(self.relevant("unrelated.dex", fields=["org.telegram.tgnet.TLRPC$User"]))
+
 class FileTests(unittest.TestCase):
-    def test_find_base_apk_layouts(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            for name, entries in (("a.apks", ["base.apk", "split_config.arm64.apk"]),
-                                  ("b.apks", ["splits/base-master.apk", "splits/base-xxhdpi.apk"]),
-                                  ("c.apkm", ["info.json", "only.apk"])):
-                path = os.path.join(tmp, name)
-                with zipfile.ZipFile(path, "w") as z:
-                    for e in entries:
-                        z.writestr(e, "x")
-                out = adapt.find_base_apk(path, os.path.join(tmp, "o"))
-                self.assertTrue(os.path.exists(out), name)
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def bundle(self, name, *with_code, without_code=()):
+        entries = {n: apk_bytes(resources=b"") for n in without_code}
+        entries.update({n: apk_bytes(classes=b"") for n in with_code})
+        return write_zip(os.path.join(self.tmp, name), entries)
+
+    def base_of(self, path):
+        out = os.path.join(self.tmp, "out")
+        return os.path.relpath(adapt.find_base_apk(path, out), out).replace(os.sep, "/")
+
+    def test_base_apk_layouts(self):
+        self.assertEqual(self.base_of(self.bundle("a.apks", "base.apk", without_code=["config.arm64.apk"])), "base.apk")
+        self.assertEqual(self.base_of(self.bundle("b.apks", "splits/base-master.apk", without_code=["splits/base-xxhdpi.apk"])),
+                         "splits/base-master.apk")
+        self.assertEqual(self.base_of(self.bundle("c.apkm", "only.apk")), "only.apk")
+
+    def test_split_without_code_is_never_the_base(self):
+        path = self.bundle("a.apks", "base-master_2.apk", without_code=["base-xxhdpi.apk"])
+        self.assertEqual(self.base_of(path), "base-master_2.apk")
+
+    def test_base_wins_over_a_feature_with_code(self):
+        self.assertEqual(self.base_of(self.bundle("a.apks", "a-feature.apk", "base.apk")), "base.apk")
+
+    def test_bundle_without_code(self):
+        with self.assertRaisesRegex(SystemExit, "no APK with code"):
+            self.base_of(self.bundle("a.apks", without_code=["config.apk"]))
 
     def test_version_order(self):
         self.assertEqual(sorted(["13.0.10.0", "13.0.2.0", "13.0.9.1"], key=adapt.vkey),
                          ["13.0.2.0", "13.0.9.1", "13.0.10.0"])
+
+class CommandTests(unittest.TestCase):
+    PROPS = "GMX_VERSION_NAME=1.0.0\nGMX_VERSION_CODE=100\n"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        for name in ("TARGETS_JSON", "JAVA_OUT", "SUPPORTED_MD", "PROPS"):
+            patch = mock.patch.object(adapt, name, self.path(name))
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.save(data(trusted="13.0.2.0"))
+        adapt.write_if_changed(adapt.PROPS, self.PROPS)
+        self.assertEqual(self.run_main("gen")[0], 0)
+
+    def path(self, name):
+        return os.path.join(self.tmp, name)
+
+    def save(self, d):
+        adapt.write_if_changed(adapt.TARGETS_JSON, adapt.dump_json(d))
+
+    def snapshot(self):
+        return [adapt.read_text(p) for p in (adapt.TARGETS_JSON, adapt.JAVA_OUT, adapt.SUPPORTED_MD, adapt.PROPS)]
+
+    def run_main(self, *argv):
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()):
+            return adapt.main(list(argv)), out.getvalue()
+
+    def analyze(self, build, *flags, version="14.0.0.0"):
+        with mock.patch.object(adapt, "load_index", return_value=build):
+            return self.run_main("analyze", "graph.apk", "--version", version, *flags)
+
+    def test_without_apply_nothing_is_written(self):
+        before = self.snapshot()
+        self.assertEqual(self.analyze(current_build())[0], 0)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_known_targets_record_the_build_without_a_release(self):
+        code, out = self.analyze(current_build(), "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("no release needed", out)
+        self.assertIn("14.0.0.0", adapt.read_text(adapt.SUPPORTED_MD))
+        self.assertEqual(adapt.read_text(adapt.PROPS), self.PROPS)
+        self.assertIn("Already on the list", self.analyze(current_build(), "--apply")[1])
+
+    def test_moved_target_bumps_the_module(self):
+        code, out = self.analyze(index(premium_class("zz9", "q"), conn(), launch()), "--apply")
+        self.assertEqual(code, 0)
+        self.assertIn("Module goes to 1.0.1", out)
+        self.assertIn('{"zz9", "q"}', adapt.read_text(adapt.JAVA_OUT))
+        self.assertEqual(self.run_main("gen", "--check")[0], 0)
+
+    def test_problem_target_writes_only_the_report(self):
+        before = self.snapshot()
+        report = self.path("report.md")
+        two = index(premium_class("a1", "q"), premium_class("b2", "r"), conn(), launch())
+        code, out = self.analyze(two, "--apply", "--report", report)
+        self.assertEqual(code, 2)
+        self.assertIn("nothing was written", out)
+        self.assertIn("**AMBIGUOUS** `premium`: candidates: a1#q, b2#r", adapt.read_text(report))
+        self.assertEqual(self.snapshot(), before)
+
+    def test_unreadable_files_are_explained(self):
+        broken = self.path("broken.apks")
+        adapt.write_if_changed(broken, "not a zip")
+        for path in (broken, self.path("missing.apks")):
+            with self.assertRaisesRegex(SystemExit, "^adapt: "):
+                self.run_main("analyze", path)
+
+    def test_stale_generated_files_are_reported(self):
+        adapt.write_if_changed(adapt.SUPPORTED_MD, "old")
+        code, out = self.run_main("gen", "--check")
+        self.assertEqual(code, 1)
+        self.assertIn("SUPPORTED_MD", out)
+
+    def test_apk_without_dex(self):
+        path = write_zip(self.path("empty.apk"), {"resources.arsc": b""})
+        with self.assertRaisesRegex(SystemExit, "no classes"):
+            self.run_main("analyze", path, "--version", "1")
+
+    @unittest.skipUnless(HAS_ANDROGUARD, "androguard is not installed")
+    def test_real_dex_end_to_end(self):
+        base = apk_bytes(classes=testdata("unrelated.dex"), classes2=testdata("graph.dex"))
+        path = write_zip(self.path("graph.apks"), {"base.apk": base})
+        code, out = self.run_main("analyze", path, "--version", "14.0.0.0", "--apply")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count("**OK**"), 6)
+        self.assertNotIn("fingerprint found", out)
+
+    @unittest.skipUnless(HAS_ANDROGUARD, "androguard is not installed")
+    def test_real_dex_fingerprint(self):
+        path = write_zip(self.path("graph.apk"), {"classes.dex": testdata("graph.dex")})
+        d = data()
+        with redirect_stderr(io.StringIO()):
+            found = adapt.load_index(path, *adapt.wanted_from(d))
+        self.assertEqual(adapt.fingerprint_candidates(found, target(d, "premium")), [("org.telegram.messenger.v40", "w")])
 
 if __name__ == "__main__":
     unittest.main()
