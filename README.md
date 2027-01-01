@@ -4,10 +4,6 @@
 
 There is nothing to configure: no interface, no settings, no background work. Enable the module, restart the app, and read one line in the log.
 
-![libxposed API 102](https://img.shields.io/badge/libxposed-API%20102-22D3EE)
-![Android 9+](https://img.shields.io/badge/Android-9%2B-3DDC84)
-![License GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-0EA5E9)
-
 > [!NOTE]
 > GMX changes only what the app reports on your device. It does not touch Telegram's or Graph Messenger's servers, so features that depend on server-side entitlements are unaffected.
 
@@ -24,15 +20,7 @@ There is nothing to configure: no interface, no settings, no background work. En
 3. Force-stop Graph Messenger and open it again.
 4. Open the module log in the LSPosed manager. It should contain `all hooks are applied`.
 
-Each release provides two builds, each with a `.sha256` checksum file:
-
-| File | Description |
-|---|---|
-| `GMX-v<version>.apk` | Signed release build. Use this one normally. |
-| `GMX-v<version>-debug.apk` | Debug build: not minified, signed with a debug key. Its stack traces contain readable names, so use it when investigating a problem. |
-
-> [!IMPORTANT]
-> Both builds have the same package name and the same hooks but different signing keys, so Android cannot update one with the other. Uninstall the installed build before switching.
+Each release contains one file, `GMX-v<version>.apk`, signed with the GMX release key.
 
 ## Compatibility
 
@@ -47,8 +35,9 @@ Each release provides two builds, each with a `.sha256` checksum file:
 | Graph Messenger build | Status |
 |---|---|
 | 13.0.2.0 | Device-tested |
+| 13.2.2.0 to 13.4.6.3 | Targets verified in the APK, not tested on a device |
 
-The supported builds and the exact methods used for each are listed in [`SUPPORTED.md`](SUPPORTED.md), which is generated from [`targets.json`](targets.json). Other builds are not blocked: GMX hooks every target that matches the installed build exactly and reports the rest, so a build that changed only some targets keeps working partially (see [Reading the log](#reading-the-log)).
+Every recorded build and the exact methods used for each are listed in [`SUPPORTED.md`](SUPPORTED.md), which is generated from [`targets.json`](targets.json). Other builds are not blocked: GMX hooks every target that matches the installed build exactly and reports the rest, so a build that changed only some targets keeps working partially (see [Reading the log](#reading-the-log)).
 
 ## What it changes
 
@@ -58,13 +47,13 @@ The supported builds and the exact methods used for each are listed in [`SUPPORT
 | `expire` | telegraph | The license expiry check reports `not expired`. |
 | `days` | telegraph | The remaining-days check reports `999`. |
 | `license` | telegraph | The license validity check reports `valid`. |
-| `remove` | telegraph | The instance-removal check reports `true`. |
+| `remove` | telegraph | The instance-removal call does nothing. |
 
 A *target* is one method the module hooks. The *group* decides how the result is worded in the log: `telegram` is Telegram Premium, `telegraph` is Graph Messenger's license system.
 
 ## Reading the log
 
-Once every target has been tried, GMX writes a short summary to the LSPosed module log under the tag `GMX`.
+Once every target has been tried, GMX writes a short summary to the LSPosed module log under the tag `GMX`. That happens when Graph Messenger's main screen opens for the first time, so an app that was only started in the background has no summary yet.
 
 | Level | Message | Meaning | What to do |
 |---|---|---|---|
@@ -73,25 +62,18 @@ Once every target has been tried, GMX writes a short summary to the LSPosed modu
 | ERROR | `telegram premium is not applied` | The Telegram Premium target was not found in this build. | [Adapt to the build](#adapting-to-a-new-graph-messenger-build). |
 | ERROR | `telegraph premium is not applied` | None of the Graph Messenger license targets were found. One line, however many failed. | Check the DEBUG lines, then adapt. |
 | ERROR | `telegraph premium is partially applied` | Some, but not all, license targets were found. | The DEBUG lines name the missing ones. |
-| WARN | `no hooks are applied, module is idle` | Nothing matched, and the module detached itself. | Update the module or adapt it to the build. |
+| WARN | `no hooks are applied, module is idle` | Nothing matched. Shown after the two `not applied` lines. | Update the module or adapt it to the build. |
 
 Per-hook details (which class and method were chosen, why one failed) are logged at DEBUG level to keep the summary short. If they are missing from the log, enable verbose logging in LSPosed.
 
 ## How it works
 
-```mermaid
-flowchart TD
-    A["Graph Messenger process starts"] --> B{"Main process?"}
-    B -- no --> Z["Module detaches"]
-    B -- yes --> C["Hook Telegram Premium"]
-    C --> D["Wait for the first LaunchActivity.onCreate"]
-    D --> E["Hook the Graph Messenger license checks"]
-    E --> F{"Every target hooked?"}
-    F -- yes --> G["Log: all hooks are applied"]
-    F -- no --> H["Log which feature is not applied"]
-```
+1. Graph Messenger starts a process. In every process except the main one the module detaches immediately.
+2. The Telegram Premium target is hooked as soon as the package is ready.
+3. On the first `LaunchActivity.onCreate`, the four Graph Messenger license targets are hooked.
+4. The summary is written to the log and the module detaches. Installed hooks stay active.
 
-**Timing.** The Premium hook is installed as soon as the package is ready. The four license targets are native methods, which have to be hooked after their library is loaded, otherwise loading can overwrite the hook. GMX therefore installs them on the first `LaunchActivity.onCreate`, then lets that method continue unchanged. If `LaunchActivity.onCreate` cannot be resolved, the native hooks are installed immediately.
+**Timing.** The four license targets are native methods. GMX hooks them on the first `LaunchActivity.onCreate` instead of at package load, so that the hooks do not depend on how the framework handles native methods registered later, then lets that method continue unchanged. If `LaunchActivity.onCreate` cannot be resolved, the native hooks are installed immediately.
 
 **Exact match.** A target is hooked only if the class exists, the method has exactly the expected parameter types, the return type (or a structural marker such as "the class holds a `TLRPC$User` field") fits, and a native target really is native. Anything else is skipped and logged, so a renamed or changed method is never hooked by accident.
 
@@ -99,8 +81,8 @@ flowchart TD
 
 ### Design
 
-- **Minimal performance impact.** GMX has no screens, services, threads, listeners, files, caches or network access. It does its real work once, when Graph Messenger's main process starts: a few class lookups and one pass over each target class's declared methods, then the hooks are installed. All other processes of the app detach from the module immediately. Afterwards a hooked call returns a value prepared in advance, and nothing is looked up, logged or written. The per-call cost is the framework's own hook dispatch plus that return.
-- **Simplicity.** All behavior lives in one logic class of about 200 lines with no bundled libraries and a single rule: match exactly or do nothing. Fewer moving parts mean fewer ways to fail, and the module can be read in one sitting.
+- **Minimal performance impact.** GMX has no screens, services, threads, listeners, files, caches or network access. It does its real work once, when Graph Messenger's main process starts: a few class lookups and one pass over each target class's declared methods, then the hooks are installed and the module detaches. Afterwards a hooked call returns a value prepared in advance, and nothing is looked up, logged or written. The per-call cost is the framework's own hook dispatch plus that return.
+- **Simplicity.** All behavior lives in two small classes, one that finds methods and one that hooks them, with no bundled libraries and a single rule: match exactly or do nothing. Fewer moving parts mean fewer ways to fail, and the module can be read in one sitting.
 - **Adaptability.** Hook targets are data, not code. Supporting a renamed method is a change to `targets.json`, a new constant-result hook is one JSON entry plus a regeneration, and a [workflow](#adapting-to-a-new-graph-messenger-build) finds moved targets in new builds and proposes the update.
 
 ## Hook targets and version handling
@@ -125,30 +107,26 @@ flowchart TD
 
 When Graph Messenger is re-obfuscated, a target such as the Premium method receives a new name. The **Adapt to Graph build** workflow detects this and proposes the update as a pull request.
 
-```mermaid
-flowchart LR
-    A["New build (.apks, .apkm or .apk)"] --> B["Adapt workflow"]
-    B --> C{"Check every target"}
-    C -- "all match" --> D["Record the build in targets.json"]
-    C -- "moved, one candidate" --> E["Add a variant, bump the version"]
-    C -- "missing, ambiguous or suspect" --> F["Workflow fails with a report"]
-    D --> G["Pull request"]
-    E --> G
-```
-
-The tool extracts `base.apk`, reads its version, and checks every target with the same rules the module applies at runtime. Each target gets one status:
+The tool extracts the base APK, reads its version, and checks every target with the same rules the module applies at runtime. Each target gets one status:
 
 | Status | Meaning | Result |
 |---|---|---|
 | OK | A known variant matches. | The build is added to that variant's version list. |
 | MOVED | No variant matches, but the trusted fingerprint finds exactly one method. | A new variant is added in front of the old ones. |
-| SUSPECT | A variant matches by signature but the fingerprint disagrees. | Nothing changes. The workflow fails. |
+| SUSPECT | The first matching variant, the one the module would hook, is not the method the fingerprint finds. | Nothing changes. The workflow fails. |
 | AMBIGUOUS | The fingerprint finds several methods. | Nothing changes. The workflow fails. |
 | MISSING | Nothing matches, or the fingerprint is not trusted yet. | Nothing changes. The workflow fails. |
 
+One target that is SUSPECT, AMBIGUOUS or MISSING is enough to leave every file unchanged. Otherwise the workflow opens a pull request, which also bumps the module version if a target moved.
+
 The *fingerprint* of the Premium target is a no-argument boolean method, in a class that holds a `TLRPC$User` field, that reads `TLRPC$User.premium`. It becomes trusted the first time it finds exactly the known target on a build where that target also matched by name, which is already the case for 13.0.2.0. A moved target is never relocated before that.
 
-**Running it.** Open **Actions > Adapt to Graph build** and enter a direct URL of the bundle, or push a bundle to `apks/` (GitHub rejects pushes over 100 MB, so a URL is usually easier). Running it again on a recorded build changes nothing.
+**Running it.** Either way works:
+
+- Commit a bundle to `apks/` and push it. Bundles are stored in Git LFS, so [Git LFS](https://git-lfs.com) must be installed. The workflow downloads only the bundle it analyzes: the newest version among the files added by the push.
+- Open **Actions > Adapt to Graph build** and enter a direct URL of the bundle. Without a URL, the newest version in `apks/` is analyzed.
+
+Running it again on a recorded build changes nothing.
 
 > [!WARNING]
 > A static match is not a device test. Test a relocated target on a device before releasing it.
@@ -160,7 +138,7 @@ A release starts in one of two ways:
 - **Automatically**, when a change to `gradle.properties` reaches `main` and no tag exists yet for that version.
 - **Manually**, by pushing a tag `v<GMX_VERSION_NAME>`, for example `v1.0.0`.
 
-The **Release** workflow builds the signed release APK and the debug APK, verifies both signatures with `apksigner`, writes the release notes and publishes both APKs with their checksums. The module version is bumped only when the compiled hook table changes, so recording a build that needs no code change never produces a release. The first version is **1.0.0** (version code 100).
+The **Release** workflow builds the signed APK, verifies with `apksigner` that it carries the GMX release certificate, writes the release notes and publishes `GMX-v<version>.apk`. The module version is bumped only when the compiled hook table changes, so recording a build that needs no code change never produces a release. The first version is **1.0.0** (version code 100).
 
 Signing needs four repository secrets:
 
@@ -171,26 +149,26 @@ Signing needs four repository secrets:
 | `KEY_ALIAS` | Key alias |
 | `KEY_PASSWORD` | Key password |
 
-Add them before the first push to `main`. That push contains `gradle.properties` and can start the release workflow for version 1.0.0, which fails without the secrets.
+A fork signs with its own key. Add the secrets before the first push to `main`, which can start a release, and replace `CERTIFICATE_SHA256` in `release.yml` with the SHA-256 digest of your certificate.
 
-**Release notes** are a short bullet list generated by `tools/changelog.py`. They contain only new, useful information: builds that became supported since the previous release (marked "not device-tested" when that applies) and subjects of commits that changed the module itself. Documentation, CI and generated-file commits are left out.
+**Release notes** are a short bullet list generated by `tools/changelog.py`. They contain only new, useful information: builds that became supported since the previous release and subjects of commits that changed the module itself. Documentation, CI and generated-file commits are left out.
 
 ```
-- Added support for Graph Messenger 13.1.0.0 (not device-tested).
+- Added support for Graph Messenger 13.4.6.0 & 13.4.6.1
 - Fix log wording
 ```
 
-The first release reads `Initial release. Supports Graph Messenger 13.0.2.0.` A release with nothing to report says `No user-facing changes.` A problem reading `targets.json` never blocks a release: the affected part is left out and a warning appears in the workflow run.
+A problem reading `targets.json` never blocks a release: the affected part is left out and a warning appears in the workflow run.
 
 ## Development
 
 ```bash
-./gradlew :app:assembleDebug                          # JDK from .java-version, Android SDK 37
+./gradlew :app:assembleRelease :app:lintRelease       # JDK from .java-version, Android SDK 37
 python3 -m unittest discover -s tools -p 'test_*.py'  # tool tests, standard library only
 python3 tools/adapt.py gen --check                    # generated files match targets.json
 ```
 
-`pip install -r tools/requirements.txt` (androguard) is needed only for `tools/adapt.py analyze`.
+`pip install -r tools/requirements.txt` (androguard) is needed only for `tools/adapt.py analyze`. Two tests that read a real DEX file are skipped without it.
 
 Every version is declared in exactly one place:
 
@@ -198,7 +176,7 @@ Every version is declared in exactly one place:
 |---|---|---|
 | Android Gradle Plugin, libxposed API | `gradle/libs.versions.toml` | Dependabot |
 | Gradle | `gradle/wrapper/gradle-wrapper.properties` | Dependabot, or `./gradlew wrapper --gradle-version` |
-| GitHub Actions | `uses:` lines in `.github/workflows/` | Dependabot |
+| GitHub Actions | `uses:` lines in `.github/workflows/`, pinned to a commit | Dependabot |
 | androguard | `tools/requirements.txt` | Dependabot |
 | JDK used by the build | `.java-version` | Toolchain watch workflow |
 | Python used by tools and workflows | `.python-version` | Toolchain watch workflow |
@@ -213,13 +191,13 @@ The JDK that runs the build and the bytecode level are separate settings. The mo
 
 | Workflow | Trigger | Purpose |
 |---|---|---|
-| CI | Push to `main`, pull requests | Runs the tool tests, checks that generated files are current, builds debug and release. |
+| CI | Push to `main`, pull requests, manual | Runs the tool tests, checks that generated files are current, builds the release APK and runs lint. Skipped when only `README.md`, `LICENSE` or `apks/` changed. |
 | Adapt to Graph build | Manual (with a URL), push to `apks/` | Checks a build against `targets.json` and opens a pull request. |
 | Toolchain watch | Weekly, manual | Tests the newest stable JDK and Python and opens a pull request if they pass. |
 | Auto release | Push to `main` that changes `gradle.properties` | Starts the Release workflow if the version has no tag yet. |
-| Release | Tag `v*`, started by Auto release | Builds, signs, verifies and publishes the release. |
+| Release | Tag `v*`, Auto release, manual | Builds, signs, verifies and publishes the release. |
 
-The Adapt and Toolchain workflows open pull requests, which requires **Settings > Actions > General > Allow GitHub Actions to create and approve pull requests**. Pull requests opened with the built-in token do not start CI, so both workflows run the build and tests themselves before opening a pull request.
+The Adapt and Toolchain workflows open pull requests, which requires **Settings > Actions > General > Allow GitHub Actions to create and approve pull requests**. CI on a pull request opened with the built-in token waits for approval, so both workflows run the build and tests themselves before opening one.
 
 ## Tools reference
 
@@ -227,7 +205,7 @@ All tools are in `tools/` and use only the standard library, except `adapt.py an
 
 | Command | Description |
 |---|---|
-| `python3 tools/adapt.py analyze FILE [--apply] [--report PATH] [--version V]` | Checks a `.apks`, `.apkm` or `.apk` against `targets.json`. Without `--apply` it only reports. With `--apply` it records the build, relocates moved targets, regenerates the generated files and bumps the module version if the compiled table changed. Exit code 0 means every target matched, 2 means at least one target needs a person. |
+| `python3 tools/adapt.py analyze FILE [--apply] [--report PATH] [--version V]` | Checks a `.apks`, `.apkm` or `.apk` against `targets.json`. Without `--apply` it only reports. With `--apply` it records the build, relocates moved targets, regenerates the generated files and bumps the module version if the compiled table changed. Exit code 0 means every target matched or was relocated, 1 means the file could not be analyzed, 2 means at least one target needs a person and nothing was written. |
 | `python3 tools/adapt.py gen [--check]` | Generates `Targets.java` and `SUPPORTED.md` from `targets.json`. With `--check` it changes nothing and exits with 1 if they are out of date. |
 | `python3 tools/changelog.py --tag TAG [--prev TAG] [--ref REF] [--repo-dir DIR]` | Prints the release notes for `TAG`, comparing against the previous `v*` tag. |
 | `python3 tools/toolchain.py compare FILE LATEST [--parts N]` | Prints `current=`, `latest=` and `newer=` for a version file (`.java-version`, `.python-version`). `--parts` is the number of numeric components that count: 1 for a JDK, 2 for Python. |
@@ -240,15 +218,19 @@ All tools are in `tools/` and use only the standard library, except `adapt.py an
 ├── .java-version, .python-version    JDK and Python used by every workflow
 ├── targets.json                      hook targets by Graph Messenger build (source of truth)
 ├── SUPPORTED.md                      generated: supported builds and the methods they use
+├── apks/                             Graph Messenger bundles for the Adapt workflow (Git LFS)
 ├── app/src/main/
 │   ├── java/com/usmanzade/gmx/
-│   │   ├── GmxModule.java            module entry point: resolve, hook, log
+│   │   ├── GmxModule.java            module entry point: hook, log
+│   │   ├── TargetResolver.java       finds the exact method of a target
 │   │   ├── Target.java               one hook target
 │   │   └── Targets.java              generated from targets.json
 │   ├── resources/META-INF/xposed/    module.prop, scope.list, java_init.list
 │   └── res/                          name, description and icon
 ├── tools/                            adapt.py, changelog.py, toolchain.py, requirements.txt, tests
-└── .github/workflows/                ci, adapt, toolchain, auto-release, release
+└── .github/
+    ├── workflows/                    ci, adapt, toolchain, auto-release, release
+    └── scripts/open-pr.sh            opens or updates the pull request of a workflow
 ```
 
 ## Troubleshooting
@@ -259,10 +241,10 @@ For problems that the [log summary](#reading-the-log) explains, follow its last 
 |---|---|---|
 | No `GMX` lines in the log | Module disabled, wrong scope, or the app was not restarted | Enable GMX, scope Graph Messenger only, force-stop the app. |
 | The module does not install | Android older than 9 (API 28) | Not supported by official LSPosed either. |
-| Android refuses to update the app | Release and debug builds use different signing keys | Uninstall the installed build first. |
+| Android refuses to update the app | The installed GMX was signed with a different key | Uninstall it, then install the release. |
 | Release notes warn that `targets.json` is not valid JSON | A broken edit such as a trailing comma or a leftover merge-conflict marker | Fix the line shown in the warning. CI fails on it too. |
 
-When reporting a problem, include the Graph Messenger version, the Android and LSPosed versions, and the `GMX` log lines including DEBUG. The debug build gives the most readable output.
+When reporting a problem, include the Graph Messenger version, the Android and LSPosed versions, and the `GMX` log lines including DEBUG.
 
 ## License
 
