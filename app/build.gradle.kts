@@ -48,7 +48,7 @@ android {
     }
 
     lint {
-        abortOnError = false
+        disable += "DataExtractionRules"
     }
 }
 
