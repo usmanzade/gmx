@@ -121,10 +121,10 @@ One target that is SUSPECT, AMBIGUOUS or MISSING is enough to leave every file u
 
 The *fingerprint* of the Premium target is a no-argument boolean method, in a class that holds a `TLRPC$User` field, that reads `TLRPC$User.premium`. It becomes trusted the first time it finds exactly the known target on a build where that target also matched by name, which is already the case for 13.0.2.0. A moved target is never relocated before that.
 
-**Running it.** Either way works:
+**Running it.** Graph Messenger bundles are kept outside git, as files of a draft release named `Graph builds`. A draft is visible only to people with write access and must never be published.
 
-- Commit a bundle to `apks/` and push it. Bundles are stored in Git LFS, so [Git LFS](https://git-lfs.com) must be installed. The workflow downloads only the bundle it analyzes: the newest version among the files added by the push.
-- Open **Actions > Adapt to Graph build** and enter a direct URL of the bundle. Without a URL, the newest version in `apks/` is analyzed.
+1. Open **Releases**, edit the draft `Graph builds` and drop the new bundle there. Its file name starts with the version, for example `13.4.6.3.apks`. Save it as a draft.
+2. Open **Actions > Adapt to Graph build** and run the workflow. It analyzes the newest version in the draft. To analyze a file from elsewhere, enter its direct URL instead.
 
 Running it again on a recorded build changes nothing.
 
@@ -191,8 +191,8 @@ The JDK that runs the build and the bytecode level are separate settings. The mo
 
 | Workflow | Trigger | Purpose |
 |---|---|---|
-| CI | Push to `main`, pull requests, manual | Runs the tool tests, checks that generated files are current, builds the release APK and runs lint. Skipped when only `README.md`, `LICENSE` or `apks/` changed. |
-| Adapt to Graph build | Manual (with a URL), push to `apks/` | Checks a build against `targets.json` and opens a pull request. |
+| CI | Push to `main`, pull requests, manual | Runs the tool tests, checks that generated files are current, builds the release APK and runs lint. Skipped when only `README.md` or `LICENSE` changed. |
+| Adapt to Graph build | Manual | Checks a build against `targets.json` and opens a pull request. |
 | Toolchain watch | Weekly, manual | Tests the newest stable JDK and Python and opens a pull request if they pass. |
 | Auto release | Push to `main` that changes `gradle.properties` | Starts the Release workflow if the version has no tag yet. |
 | Release | Tag `v*`, Auto release, manual | Builds, signs, verifies and publishes the release. |
@@ -218,7 +218,6 @@ All tools are in `tools/` and use only the standard library, except `adapt.py an
 ├── .java-version, .python-version    JDK and Python used by every workflow
 ├── targets.json                      hook targets by Graph Messenger build (source of truth)
 ├── SUPPORTED.md                      generated: supported builds and the methods they use
-├── apks/                             Graph Messenger bundles for the Adapt workflow (Git LFS)
 ├── app/src/main/
 │   ├── java/com/usmanzade/gmx/
 │   │   ├── GmxModule.java            module entry point: hook, log

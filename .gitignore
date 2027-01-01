@@ -8,6 +8,8 @@ __pycache__/
 .DS_Store
 *.iml
 *.apk
+*.apks
+*.apkm
 *.aab
 *.jks
 *.keystore

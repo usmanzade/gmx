@@ -333,6 +333,10 @@ class FileTests(unittest.TestCase):
                          "splits/base-master.apk")
         self.assertEqual(self.base_of(self.bundle("c.apkm", "only.apk")), "only.apk")
 
+    def test_plain_apk_needs_no_extension(self):
+        path = write_zip(os.path.join(self.tmp, "graph-build"), {"classes.dex": b""})
+        self.assertEqual(adapt.find_base_apk(path, self.tmp), path)
+
     def test_split_without_code_is_never_the_base(self):
         path = self.bundle("a.apks", "base-master_2.apk", without_code=["base-xxhdpi.apk"])
         self.assertEqual(self.base_of(path), "base-master_2.apk")
@@ -378,8 +382,9 @@ class CommandTests(unittest.TestCase):
             return adapt.main(list(argv)), out.getvalue()
 
     def analyze(self, build, *flags, version="14.0.0.0"):
+        apk = write_zip(self.path("graph-build"), {"classes.dex": b""})
         with mock.patch.object(adapt, "load_index", return_value=build):
-            return self.run_main("analyze", "graph.apk", "--version", version, *flags)
+            return self.run_main("analyze", apk, "--version", version, *flags)
 
     def test_without_apply_nothing_is_written(self):
         before = self.snapshot()
@@ -426,7 +431,7 @@ class CommandTests(unittest.TestCase):
 
     def test_apk_without_dex(self):
         path = write_zip(self.path("empty.apk"), {"resources.arsc": b""})
-        with self.assertRaisesRegex(SystemExit, "no classes"):
+        with self.assertRaisesRegex(SystemExit, "no APK with code"):
             self.run_main("analyze", path, "--version", "1")
 
     @unittest.skipUnless(HAS_ANDROGUARD, "androguard is not installed")

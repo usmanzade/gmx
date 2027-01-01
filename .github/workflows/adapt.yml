@@ -6,9 +6,6 @@ on:
       apks_url:
         description: Direct URL of a Graph Messenger .apks/.apkm/.apk (optional)
         required: false
-  push:
-    branches: [main]
-    paths: ['apks/**']
 
 permissions: {}
 
@@ -32,8 +29,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 0
-          filter: blob:none
           persist-credentials: false
 
       - name: Set up Python
@@ -51,33 +46,31 @@ jobs:
 
       - name: Get the Graph Messenger build
         env:
+          GH_TOKEN: ${{ github.token }}
           APKS_URL: ${{ inputs.apks_url }}
-          BEFORE: ${{ github.event.before }}
         run: |
+          build="${RUNNER_TEMP}/graph-build"
           if [ -n "${APKS_URL}" ]; then
-            build="${RUNNER_TEMP}/graph-build"
             curl -fL --retry 3 -o "${build}" "${APKS_URL}"
           else
-            builds=""
-            if [ -n "${BEFORE}" ]; then
-              builds=$(git diff --no-renames --name-only --diff-filter=AM "${BEFORE}" HEAD -- apks || true)
-            fi
-            build=$(printf '%s\n' "${builds:-$(git ls-files apks)}" | sort -V | tail -n 1)
-            if [ -z "${build}" ]; then
-              echo "No build to analyze: give apks_url or put a file in apks/" >&2
+            newest=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '
+              .[] | select(.draft and .name == "Graph builds") | .assets[]
+              | select(.name | test("\\.(apks|apkm|apk)$")) | "\(.name) \(.id)"' | sort -V | tail -n 1)
+            if [ -z "${newest}" ]; then
+              echo "No build to analyze: give apks_url or add a file to the draft release \"Graph builds\"" >&2
               exit 1
             fi
-            git lfs pull --include "${build}"
+            echo "Analyzing ${newest% *}"
+            gh api -H "Accept: application/octet-stream" \
+              "repos/${GITHUB_REPOSITORY}/releases/assets/${newest##* }" > "${build}"
           fi
-          echo "Analyzing ${build}"
-          echo "BUILD_FILE=${build}" >> "$GITHUB_ENV"
 
       - name: Analyze and update targets
         id: analyze
         run: |
           report="${RUNNER_TEMP}/report.md"
           code=0
-          python tools/adapt.py analyze "${BUILD_FILE}" --apply --report "${report}" || code=$?
+          python tools/adapt.py analyze "${RUNNER_TEMP}/graph-build" --apply --report "${report}" || code=$?
           if [ -f "${report}" ]; then
             cat "${report}" >> "$GITHUB_STEP_SUMMARY"
             echo "version=$(head -n 1 "${report}" | sed 's/^## Graph Messenger //')" >> "$GITHUB_OUTPUT"

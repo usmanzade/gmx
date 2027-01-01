@@ -90,10 +90,7 @@ def read_dex(dex, class_descs, field_descs):
 def load_index(apk_path, class_descs, field_descs):
     index = {}
     with zipfile.ZipFile(apk_path) as z:
-        names = sorted(n for n in z.namelist() if DEX_NAME.fullmatch(n))
-        if not names:
-            raise SystemExit("no classes*.dex in " + apk_path)
-        for name in names:
+        for name in sorted(n for n in z.namelist() if DEX_NAME.fullmatch(n)):
             dex = z.read(name)
             if dex_is_relevant(dex, class_descs, field_descs):
                 index.update((klass.name, klass) for klass in read_dex(dex, class_descs, field_descs))
@@ -371,9 +368,9 @@ def has_code(bundle, name):
         return "classes.dex" in apk.namelist()
 
 def find_base_apk(path, tmp):
-    if path.lower().endswith(".apk"):
-        return path
     with zipfile.ZipFile(path) as z:
+        if "classes.dex" in z.namelist():
+            return path
         apks = [n for n in z.namelist() if n.lower().endswith(".apk")]
         apks.sort(key=lambda n: (n not in BASE_APKS, not os.path.basename(n).startswith("base")))
         pick = next((n for n in apks if has_code(z, n)), None)
