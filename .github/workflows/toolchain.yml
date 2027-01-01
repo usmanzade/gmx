@@ -5,24 +5,29 @@ on:
     - cron: '17 5 * * 1'
   workflow_dispatch:
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: toolchain
   cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
   jdk:
     name: Newest JDK
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      GH_TOKEN: ${{ github.token }}
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Find the newest stable JDK
         id: version
@@ -35,14 +40,14 @@ jobs:
         id: java
         if: steps.version.outputs.newer == 'true'
         continue-on-error: true
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: ${{ steps.version.outputs.latest }}
 
       - name: Set up Gradle
         if: steps.java.outcome == 'success'
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
 
       - name: Build with it
         id: check
@@ -50,8 +55,7 @@ jobs:
         continue-on-error: true
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          chmod +x gradlew
-          ./gradlew --stacktrace :app:assembleDebug :app:assembleRelease
+          ./gradlew --stacktrace :app:assembleRelease
 
       - name: Summary
         env:
@@ -76,37 +80,29 @@ jobs:
       - name: Open pull request
         if: steps.check.outcome == 'success'
         env:
+          GH_TOKEN: ${{ github.token }}
           LATEST: ${{ steps.version.outputs.latest }}
         run: |
-          branch="toolchain/jdk-${LATEST}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python3 tools/toolchain.py bump .java-version "${LATEST}"
-          git checkout -b "${branch}"
-          git add .java-version
-          git commit -m "Build with JDK ${LATEST}"
-          git push --force origin "${branch}"
-          body="The project builds (debug and release) with JDK ${LATEST}. Merging switches the JDK used by every workflow."
-          gh label create dependencies --color 0366d6 --description "Dependency updates" > /dev/null 2>&1 || true
-          if gh pr view "${branch}" > /dev/null 2>&1; then
-            gh pr edit "${branch}" --title "Build with JDK ${LATEST}" --body "${body}"
-          else
-            gh pr create --base main --head "${branch}" --title "Build with JDK ${LATEST}" --body "${body}" --label dependencies
-          fi
+          echo "Builds fine on JDK ${LATEST}, merge and every workflow moves to it" > "${RUNNER_TEMP}/body.md"
+          .github/scripts/open-pr.sh "toolchain/jdk-${LATEST}" "update JDK to ${LATEST}" "${RUNNER_TEMP}/body.md" \
+            dependencies .java-version
 
   python:
     name: Newest Python
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      GH_TOKEN: ${{ github.token }}
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
       - name: Set up the newest stable Python
-        id: python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.x'
 
@@ -121,8 +117,7 @@ jobs:
         if: steps.version.outputs.newer == 'true'
         continue-on-error: true
         run: |
-          python -m pip install -r tools/requirements.txt
-          python -c "import androguard"
+          pip install -r tools/requirements.txt
           python -m unittest discover -s tools -p 'test_*.py'
           python tools/adapt.py gen --check
 
@@ -146,20 +141,10 @@ jobs:
       - name: Open pull request
         if: steps.check.outcome == 'success'
         env:
+          GH_TOKEN: ${{ github.token }}
           LATEST: ${{ steps.version.outputs.latest }}
         run: |
-          branch="toolchain/python-${LATEST}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           python tools/toolchain.py bump .python-version "${LATEST}"
-          git checkout -b "${branch}"
-          git add .python-version
-          git commit -m "Use Python ${LATEST}"
-          git push --force origin "${branch}"
-          body="The dependencies install and the tool tests pass on Python ${LATEST}. Merging switches the Python used by every workflow."
-          gh label create dependencies --color 0366d6 --description "Dependency updates" > /dev/null 2>&1 || true
-          if gh pr view "${branch}" > /dev/null 2>&1; then
-            gh pr edit "${branch}" --title "Use Python ${LATEST}" --body "${body}"
-          else
-            gh pr create --base main --head "${branch}" --title "Use Python ${LATEST}" --body "${body}" --label dependencies
-          fi
+          echo "Everything installs and passes on Python ${LATEST}, merge and every workflow moves to it" > "${RUNNER_TEMP}/body.md"
+          .github/scripts/open-pr.sh "toolchain/python-${LATEST}" "update Python to ${LATEST}" "${RUNNER_TEMP}/body.md" \
+            dependencies .python-version

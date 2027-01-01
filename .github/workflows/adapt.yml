@@ -10,130 +10,119 @@ on:
     branches: [main]
     paths: ['apks/**']
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 concurrency:
   group: adapt
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   adapt:
+    name: Adapt
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    env:
-      GH_TOKEN: ${{ github.token }}
-      APKS_URL: ${{ inputs.apks_url }}
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 2
-          lfs: true
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: tools/requirements.txt
 
       - name: Install tool dependencies
         run: pip install -r tools/requirements.txt
 
       - name: Tool tests
-        run: python3 -m unittest discover -s tools -p 'test_*.py'
+        run: python -m unittest discover -s tools -p 'test_*.py'
 
       - name: Get the Graph Messenger build
+        env:
+          APKS_URL: ${{ inputs.apks_url }}
+          BEFORE: ${{ github.event.before }}
         run: |
           if [ -n "${APKS_URL}" ]; then
-            curl -fL --retry 3 -o "${RUNNER_TEMP}/graph-build" "${APKS_URL}"
-            echo "BUILD_FILE=${RUNNER_TEMP}/graph-build" >> "$GITHUB_ENV"
-            exit 0
+            build="${RUNNER_TEMP}/graph-build"
+            curl -fL --retry 3 -o "${build}" "${APKS_URL}"
+          else
+            builds=""
+            if [ -n "${BEFORE}" ]; then
+              builds=$(git diff --no-renames --name-only --diff-filter=AM "${BEFORE}" HEAD -- apks || true)
+            fi
+            build=$(printf '%s\n' "${builds:-$(git ls-files apks)}" | sort -V | tail -n 1)
+            if [ -z "${build}" ]; then
+              echo "No build to analyze: give apks_url or put a file in apks/" >&2
+              exit 1
+            fi
+            git lfs pull --include "${build}"
           fi
-          file=""
-          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            file=$(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- 'apks/*' | grep -v '\.gitkeep$' | tail -n 1 || true)
-          fi
-          if [ -z "${file}" ]; then
-            file=$(ls -t apks/* 2>/dev/null | grep -v '\.gitkeep$' | head -n 1 || true)
-          fi
-          if [ -z "${file}" ]; then
-            echo "No build to analyze: give apks_url or put a file in apks/" >&2
-            exit 1
-          fi
-          echo "BUILD_FILE=${file}" >> "$GITHUB_ENV"
+          echo "Analyzing ${build}"
+          echo "BUILD_FILE=${build}" >> "$GITHUB_ENV"
 
       - name: Analyze and update targets
         id: analyze
         run: |
-          set +e
-          python3 tools/adapt.py analyze "${BUILD_FILE}" --apply --report report.md
-          echo "rc=$?" >> "$GITHUB_OUTPUT"
-          test -s report.md
-          echo "version=$(head -n 1 report.md | sed 's/^## Graph Messenger //')" >> "$GITHUB_OUTPUT"
-          cat report.md >> "$GITHUB_STEP_SUMMARY"
-          exit 0
+          report="${RUNNER_TEMP}/report.md"
+          code=0
+          python tools/adapt.py analyze "${BUILD_FILE}" --apply --report "${report}" || code=$?
+          if [ -f "${report}" ]; then
+            cat "${report}" >> "$GITHUB_STEP_SUMMARY"
+            echo "version=$(head -n 1 "${report}" | sed 's/^## Graph Messenger //')" >> "$GITHUB_OUTPUT"
+          fi
+          case "${code}" in
+            0) ;;
+            2) echo "::error::At least one target is SUSPECT, AMBIGUOUS or MISSING, see the report" ;;
+            *) echo "::error::The build could not be analyzed, see the message above" ;;
+          esac
+          exit "${code}"
 
       - name: Detect changes
         id: diff
         run: |
-          if git diff --quiet -- targets.json SUPPORTED.md gradle.properties app/src; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-          fi
-          if git diff --quiet -- app/src gradle.properties; then
-            echo "module=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "module=true" >> "$GITHUB_OUTPUT"
-          fi
+          changed() { if git diff --quiet -- "$@"; then echo false; else echo true; fi; }
+          echo "any=$(changed targets.json SUPPORTED.md gradle.properties app/src)" >> "$GITHUB_OUTPUT"
+          echo "module=$(changed gradle.properties app/src)" >> "$GITHUB_OUTPUT"
 
       - name: Set up JDK
         if: steps.diff.outputs.module == 'true'
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version-file: .java-version
 
       - name: Set up Gradle
         if: steps.diff.outputs.module == 'true'
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb
 
       - name: Build the changed module
         if: steps.diff.outputs.module == 'true'
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          chmod +x gradlew
-          ./gradlew --stacktrace :app:assembleDebug
+          ./gradlew --stacktrace :app:assembleRelease
 
       - name: Open pull request
-        if: steps.diff.outputs.changed == 'true'
+        if: steps.diff.outputs.any == 'true'
         env:
+          GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.analyze.outputs.version }}
           MODULE_CHANGED: ${{ steps.diff.outputs.module }}
         run: |
-          version="$(printf '%s' "${VERSION}" | tr -c 'A-Za-z0-9._-' '_')"
-          branch="adapt/graph-${version}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "${branch}"
-          git add targets.json SUPPORTED.md gradle.properties app/src/main/java/com/usmanzade/gmx/Targets.java
-          git commit -m "Adapt to Graph Messenger ${version}"
-          git push --force origin "${branch}"
+          title="${VERSION} works as is"
           if [ "${MODULE_CHANGED}" = "true" ]; then
-            title="Adapt hook targets to Graph Messenger ${version}"
-          else
-            title="Record Graph Messenger ${version} as supported"
+            title="hooks for ${VERSION}"
           fi
-          gh label create targets --color 22D3EE --description "Hook target updates" > /dev/null 2>&1 || true
-          if gh pr view "${branch}" > /dev/null 2>&1; then
-            gh pr edit "${branch}" --title "${title}" --body-file report.md --add-label targets
-          else
-            gh pr create --base main --head "${branch}" --title "${title}" --body-file report.md --label targets
-          fi
-
-      - name: Fail when a target needs a human
-        if: steps.analyze.outputs.rc != '0'
-        run: |
-          echo "At least one target is SUSPECT, AMBIGUOUS or MISSING. See the report above." >&2
-          exit 1
+          .github/scripts/open-pr.sh "adapt/graph-${VERSION}" "${title}" "${RUNNER_TEMP}/report.md" targets \
+            targets.json SUPPORTED.md gradle.properties app/src/main/java/com/usmanzade/gmx/Targets.java
