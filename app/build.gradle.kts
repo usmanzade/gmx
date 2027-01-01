@@ -7,6 +7,7 @@ val keystorePath: String? = providers.environmentVariable("KEYSTORE_PATH").orNul
 android {
     namespace = "com.usmanzade.gmx"
     compileSdk = 37
+    enableKotlin = false
 
     defaultConfig {
         applicationId = "com.usmanzade.gmx"
