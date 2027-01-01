@@ -4,6 +4,7 @@
 */build/
 /captures/
 .cxx/
+__pycache__/
 .DS_Store
 *.iml
 *.apk
